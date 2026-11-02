@@ -5,3 +5,7 @@ data/*.rds
 data/processed/*.parquet
 data/processed/*.npy
 EOF
+.npz
+.npy
+data
+outputs
