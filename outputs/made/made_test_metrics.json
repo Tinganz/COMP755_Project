@@ -1,9 +1,0 @@
-{
-  "test_nats_per_row": 51.644832906270324,
-  "test_nats_per_bit": 0.22953259069453477,
-  "test_bits_per_dimension": 0.33114553031740157,
-  "n_train_rows": 621148,
-  "n_validation_rows": 92978,
-  "n_test_rows": 95346,
-  "n_samples": 10000
-}
