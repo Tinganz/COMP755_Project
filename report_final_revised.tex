@@ -1,0 +1,252 @@
+\documentclass{article}
+\usepackage[final]{neurips_2018}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{xcolor}
+
+\title{Learning Normalized Distributions and Conditional Queries for High-Dimensional Discrete Data}
+\author{%
+  Yunchen Zhang \\
+  Department of Economics \\
+  University of North Carolina at Chapel Hill \\
+  Chapel Hill, NC 27599 \\
+  \texttt{yczhang@unc.edu} \\
+  \And
+  Tingan Zhu \\
+  Department of Computer Science \\
+  University of North Carolina at Chapel Hill \\
+  Chapel Hill, NC 27599 \\
+  \texttt{tingan@cs.unc.edu} \\
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We compare machine-learning methods for estimating a normalized joint distribution over high-dimensional discrete records and answering conditional queries when only part of a record is observed. The current benchmark contains 45 five-category financial characteristics per security-quarter. We implement an empirical factorized categorical baseline, a multi-order categorical Masked Autoencoder for Distribution Estimation (MADE), and a tractable probabilistic circuit (PC) using SPFlow's hidden Chow--Liu tree (HCLT). MADE is trained on naturally incomplete rows by scoring only observed characteristics; on held-out artificial masks it achieves 1.1324 nats per hidden characteristic, compared with 1.6095 for the factorized baseline. The initial HCLT experiment, trained on a 50,000-row complete-case sample, obtains 1.5866 nats per characteristic on complete test records, compared with 1.5891 for a factorized model trained on the same sample. These PC results are preliminary and use a different training population from the all-row MADE experiment. Artificially hidden values are scored only when their original values are known; the experiments do not establish recovery of naturally missing values.
+\end{abstract}
+
+\section{Introduction}
+
+A density estimator for partially observed high-dimensional records should do two things: assign a normalized probability to a complete record and evaluate evidence or conditional probabilities for arbitrary observed subsets. This project compares three approaches with different inductive biases and computational trade-offs: an independent categorical baseline, autoregressive neural density estimation with MADE, and tractable probabilistic circuits.
+
+Our current test bed is a financial panel containing security-quarter records and 45 ranked characteristics. The data provide naturally varying observation patterns and substantial feature dependence, but our target is the joint distribution of characteristics, not security returns. We focus on how the models learn distributions, how their hyperparameters and checkpoints are selected, and how they answer controlled conditional queries. Two further datasets---Wall Street Journal article features through ProQuest TDM Studio and UCI Census-Income (KDD)---remain planned extensions [8,9].
+
+The main questions are: (1) Does modeling dependence improve held-out likelihood over independent marginals? (2) How does MADE's order-conditioned evaluation compare with a tractable circuit's direct marginalization? (3) How do architecture and training choices affect those results? 
+
+\section{Data and Prediction Task}
+
+The prepared panel contains 809,472 security-quarter rows, 21,227 distinct securities, 45 characteristics, and 148 quarters from 1984Q1 to 2020Q4. Each characteristic is converted to one of five rank categories using four cutoffs. Thus, the modeled record is a vector $\mathbf z_i\in\{0,1,2,3,4\}^{45}$. A separate observation vector $\mathbf r_i\in\{0,1\}^{45}$ records which characteristics are available. Natural missing values are not assigned a category. The implementation also stores five interval-indicator columns per characteristic (225 columns total), but these are a one-hot representation of 45 five-state variables, not 225 unconstrained binary variables. Preserving the categorical support avoids assigning probability to invalid indicator combinations.
+
+Rows are split chronologically: 621,148 training rows (1984Q1--2009Q3), 92,978 validation rows (2009Q4--2015Q1), and 95,346 test rows (2015Q2--2020Q4). About 10.26\% of characteristic cells are naturally missing, and 189,374 records are complete. This chronological split prevents later quarters from influencing model fitting or checkpoint selection.
+
+The primary learning objective is likelihood. For observed coordinates $O_i=\{j:r_{ij}=1\}$, the observed-data likelihood is
+\begin{equation}
+  p_\theta(\mathbf z_{i,O_i}) = \sum_{\mathbf z_{i,\bar O_i}} p_\theta(\mathbf z_i),
+\end{equation}
+where unknown coordinates are marginalized rather than treated as zeros. For controlled conditional evaluation, we additionally hide a subset $H_i$ of originally observed characteristics and score their known values conditional on the visible coordinates $O_i$:
+\begin{equation}
+  p_\theta(\mathbf z_{i,H_i}\mid\mathbf z_{i,O_i})
+  = \frac{p_\theta(\mathbf z_{i,O_i},\mathbf z_{i,H_i})}{p_\theta(\mathbf z_{i,O_i})}.
+\end{equation}
+This evaluates conditional prediction under artificial masking. Since the hidden target is known in this protocol, it does not by itself identify the values of naturally missing characteristics [1,6].
+
+\section{Models and Learning Procedures}
+
+\subsection{Factorized categorical reference}
+
+The simplest model estimates a separate five-category distribution for each characteristic from its observed training values:
+\begin{equation}
+ p_{\mathrm{fac}}(\mathbf z)=\prod_{j=1}^{45}\widehat p_j(z_j),\qquad
+ \widehat p_j(a)=\frac{\sum_{i\in\mathcal D_{\mathrm{tr}}} r_{ij}\,\mathbf 1[z_{ij}=a]}{\sum_{i\in\mathcal D_{\mathrm{tr}}}r_{ij}},
+ \quad a\in\{0,1,2,3,4\}.
+\end{equation}
+It is a useful reference because it respects the five-category support and requires no neural optimization, while making the independence assumption explicit: observing one characteristic cannot change the predicted distribution of another. We fit it both to complete training rows and, where specified, to all available observed values. Matched comparisons use the same training population wherever possible.
+
+\subsection{Multi-order categorical MADE}
+
+MADE represents a joint distribution by the chain rule [2]. For an ordering $\pi$ of the 45 characteristics,
+\begin{equation}
+ p_\theta^\pi(\mathbf z)=\prod_{k=1}^{45}p_\theta^\pi\bigl(z_{\pi(k)}\mid z_{\pi(<k)}\bigr).
+\end{equation}
+Our MADE model uses a masked feed-forward network with one hidden layer of 256 units. Its input is a row encoded as 45 five-way one-hot characteristics (225 numeric inputs); its output is 45 sets of five logits, converted by a softmax to one conditional categorical distribution per characteristic. The input and output therefore refer to the same underlying record: the network output parameterizes conditional distributions, rather than predicting a single class or producing one probability for the entire row. Multiplying the chain-rule factors gives the row probability.
+
+The MADE masks enforce that each conditional distribution depends only on earlier variables in the selected ordering. To use naturally incomplete rows, we order observed characteristics before naturally missing ones and evaluates only the observed prefix likelihood. Missing labels do not enter the loss. At conditional test time, visible coordinates are placed before the artificially hidden known coordinates; the conditional log probability is obtained from the corresponding chain-rule terms. This is exact for the selected order and learned MADE distribution, but different orders can define different approximations. We therefore report an order-sensitivity diagnostic and also evaluates multiple orders as a sensitivity analysis; the resulting order mixture is reported separately from any single-order model.
+
+Training uses Adam with learning rate $10^{-3}$, minibatches of 256, gradient updates scheduled over 1,024 rows, and up to 50 epochs. The validation observed-data negative log-likelihood selects the checkpoint. Training stops after six epochs without validation improvement, and checkpoint state is saved so long runs can resume. This combination separates optimization from model selection: the test period is used only for final reporting. The network width, number of layers, order strategy, learning rate, and stopping rule are treated as tunable choices; reported values are the current configuration, not a completed hyperparameter search.
+
+\subsection{Probabilistic circuit: current HCLT implementation}
+
+A probabilistic circuit represents a distribution using sum and product operations over local distributions. With a valid decomposable and complete structure, marginal likelihoods can be evaluated by propagating sums and products through the circuit, which supports exact evidence and conditional queries [3,7]. Unlike MADE, the circuit does not need to reorder the evidence separately for every query. Its accuracy and computational cost depend on the chosen structure and its parameterization.
+
+Our PC implementation uses SPFlow and separates structure specification from model construction and optimization. This design makes circuit families and structural hyperparameters independently configurable while keeping the likelihood and evaluation interface consistent. The default family is a hidden Chow--Liu tree (HCLT): pairwise dependencies determine a tree-structured organization, while latent states enrich the hidden representation. The current design uses 45 categorical variables, five states per variable, eight hidden states, one tree candidate, and mutual-information pseudocount 1.0. The pseudocount regularizes pairwise estimates, while the tree structure offers a compact dependence model that is tractable to evaluate. A RAT-SPN is also implemented as an alternative family, using recursive region partitions, categorical leaves, and configurable depth, region channels, repetitions, leaf channels, and root channels; its learning procedure is detailed below.
+
+For the initial HCLT run, we cap training at 50,000 complete training rows so that structure learning and parameter optimization are practical during iteration. It trains with minibatches of 512, Adam at learning rate $10^{-3}$, and at most 20 epochs; validation likelihood selects the best checkpoint, with patience four. The current run selected epoch 8. Complete cases are used in this PC experiment so that the initial structure-learning result and full-vector score are straightforward to interpret. This is a deliberate first implementation choice, not a requirement of PCs: a later design can use missing evidence during fitting or increase the training sample, subject to the circuit learner's supported objectives.
+
+At evaluation, an evidence vector contains observed categories and marks marginalized coordinates as missing. The circuit computes the log likelihood of that evidence. For known artificially hidden values, the conditional log likelihood is computed as the difference between full-record and visible-evidence log likelihoods. Therefore the PC can answer arbitrary-subset queries directly under its fixed joint distribution. Our current evaluation includes a 30\% artificial hiding protocol on complete test cases.
+
+\subsection{RAT-SPN structure, learning, and motivation}
+
+We also implement a RAT-SPN (Random And Tensorized Sum-Product Network) as an alternative PC family [7,10]. RAT-SPNs use recursive region decompositions: a region represents a set of variables, and partition nodes split that scope into disjoint subsets. Product operations combine the subsets, while sum operations mix alternative decompositions or components. Randomized partitions and multiple repetitions expose the model to different groupings of the 45 characteristics. Sum channels provide multiple mixture components at internal regions; categorical leaf channels provide alternative local distributions for each five-state characteristic. In our implementation each characteristic has a categorical leaf module with five categories and four leaf channels. The configurable design uses depth 5, 8 region channels, 2 repetitions, and 1 root channel.
+
+These choices express a machine-learning bias toward compositional dependence. Products encode conditional independence between disjoint scopes within a component; sums represent alternatives and can capture multimodality and dependencies that a single product factorization cannot. Increasing depth allows interactions to be composed across more levels. More channels and repetitions increase the number of alternative components and partitions, raising expressive capacity as well as parameter count and computation. This gives direct tuning controls for the bias--variance and capacity--cost trade-offs. The model remains tractable because its sum and product graph obeys the circuit's scope constraints, so exact marginalization can be performed by evaluating the same graph with missing evidence.
+
+The implementation constructs SPFlow categorical leaves, composes them into a RAT-SPN using the selected depth, region-channel, repetition, and root settings, and fits all trainable circuit parameters by minibatch maximum likelihood. For each complete training row $\mathbf{x}$, the loss is $-\log p_\theta(\mathbf{x})$; gradients are propagated through sums, products, and leaf distributions and updated with Adam. We use learning rate $10^{-3}$, batch size 512, at most 20 epochs, and validation-NLL checkpoint selection with patience four. This is end-to-end likelihood learning of the parameters for a fixed structured circuit. The randomized recursive architecture supplies structural diversity; gradient optimization adapts mixture weights and categorical distributions to the data. The present result table reports the HCLT run, not a RAT-SPN score. RAT-SPN is an implemented alternative whose results should be added after it is run and tuned under the same split, training population, and query masks.
+
+From a modeling perspective, PCs are attractive when the query workload includes many different evidence subsets: one normalized joint model supports full likelihood, marginals, and conditionals through exact inference, without retraining for each mask. Relative to the factorized baseline, HCLT and RAT-SPN can learn cross-characteristic dependencies and mixtures. Relative to MADE, they offer order-independent evidence evaluation and exact circuit marginalization, while MADE often offers a flexible neural parameterization and strong likelihood performance. Tractability is a guarantee about inference for the chosen circuit, not a guarantee of better predictive accuracy. In the current experiments, MADE's matched artificial-mask conditional NLL is substantially lower than the preliminary HCLT's full-vector score, but those are different metrics and training populations. The available evidence therefore supports the PC advantage in query flexibility and exact marginalization; a claim of superior predictive performance requires a matched PC--MADE conditional evaluation.
+
+\subsection{Joint mask-and-value MADE (exploratory)}
+
+A separate experiment explores a joint model of observation patterns and values, with a Bernoulli autoregressive mask component and a categorical MADE value component conditioned on the mask. This is distinct from the value-only likelihood comparisons above. Its purpose is to investigate whether the observation pattern can be modeled jointly with the measured values; the current report does not treat it as evidence that naturally missing values are recoverable. Any future comparison should report mask likelihood separately from value likelihood and state the assumptions needed to interpret the observation process.
+
+\section{Experimental Design and Tuning}
+
+\subsection{Likelihood metrics}
+
+We report negative log-likelihood (NLL), where lower values indicate that the model assigns more probability to the held-out observations. Nats use the natural logarithm. For comparability across records with different numbers of observed or hidden fields, we report both totals per row and normalized NLL per scored characteristic. Specifically,
+\begin{align}
+ L_{\mathrm{obs}} &= \frac{1}{|\mathcal D|}\sum_{i\in\mathcal D}\frac{-\log p_\theta(\mathbf z_{i,O_i})}{|O_i|},\\
+ L_{\mathrm{cond}} &= \frac{1}{|\mathcal Q|}\sum_{i\in\mathcal Q}\frac{-\log p_\theta(\mathbf z_{i,H_i}\mid\mathbf z_{i,O_i})}{|H_i|},\\
+ L_{\mathrm{full}} &= \frac{1}{45|\mathcal D_{\mathrm{complete}}|}\sum_{i\in\mathcal D_{\mathrm{complete}}}-\log p_\theta(\mathbf z_i).
+\end{align}
+In the conditional metric, each query is first normalized by its number of hidden targets and then queries are averaged equally. Full-vector NLL is evaluated only on complete records. MADE observed-data and conditional likelihoods use the relevant order; its full-vector result uses the stated fixed evaluation order.
+
+\subsection{Controlled masks and matched comparisons}
+
+The main conditional protocol starts from observed characteristics and randomly hides about 30\% of them in complete groups, retaining the original values as known targets. The same query masks are used across the factorized and MADE models. The PC evaluation applies the same general idea to complete test cases and evaluates exact evidence likelihoods. Comparisons should be made within a metric and a matched evaluation population: for example, a MADE conditional score is not directly comparable to an HCLT full-vector score. The initial PC training cap also means its test result is not directly matched to MADE's all-row training regime.
+
+We use validation NLL for checkpoint selection, then report test scores once for the selected model. We additionally report a descriptive quarter-resampled interval for the paired conditional improvement and a per-quarter plot. Because adjacent quarters may be dependent, this interval is descriptive rather than a full correction for temporal dependence. Future tuning should compare several architecture and optimization settings on validation data only, preserve the chronological test split, and report the selected configuration alongside the score.
+
+\section{Results}
+
+\subsection{Dependence and factorized baseline}
+
+Pairwise mutual information estimates over the 45 characteristics show heterogeneous dependence. Seventeen of the 20 strongest training-period pairs also appear among the 20 strongest test-period pairs, although their strengths vary over time. These estimates are computed only on rows where both characteristics are observed; they are descriptive and motivate testing dependence models rather than proving that a particular structure is optimal.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.8\linewidth]{all_pair_mutual_information.png}
+    \caption{Pairwise mutual information for the 45 five-category characteristics, estimated on records where both members of each pair are observed.}
+    \label{fig:pairwise_mi}
+\end{figure}
+
+The factorized results in Table~\ref{tab:baseline} are near the five-category uniform reference, $\log 5\approx1.6094$ nats per characteristic. The complete-case fit is modestly better because category frequencies are not perfectly uniform. Scores from the complete-case and all-row fits concern different training populations and should not be read as an isolated effect of missing-data handling.
+
+\begin{table}[t]
+\caption{Factorized categorical test NLL (nats per scored characteristic). Complete-case and all-row fits use their indicated populations.}
+\label{tab:baseline}
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Evaluation target & Factorized & Uniform ($\log 5$) \\
+\midrule
+Complete rows: full vector ($N=25{,}765$) & 1.5891 & 1.6094 \\
+Complete rows: 30\% conditional & 1.5893 & 1.6094 \\
+All rows: observed values ($N=95{,}346$) & 1.6095 & 1.6094 \\
+All rows: 30\% conditional & 1.6095 & 1.6094 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{MADE performance}
+
+Table~\ref{tab:made} shows that multi-order MADE substantially improves conditional prediction over the matched factorized baseline. On the shared random 30\% masks, test conditional NLL falls from 1.6095 to 1.1324 nats per hidden characteristic, a reduction of 0.4771 nats (29.6\%). The descriptive quarter-resampled 95\% interval for the paired gain is [0.4652, 0.4876]. MADE also improves observed-data likelihood on all test rows and complete-vector likelihood on complete test cases. Validation conditional NLL is 1.1134, compared with 1.1324 on test.
+
+\begin{table}[t]
+\caption{Chronological test NLL (nats per scored characteristic; lower is better). Conditional scores use shared artificial masks. MADE full-vector scores use a fixed order.}
+\label{tab:made}
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Test target & Factorized & Multi-order MADE \\
+\midrule
+Complete rows: full vector ($N=25{,}765$) & 1.6090 & 1.3101 \\
+All rows: observed values ($N=95{,}346$) & 1.6095 & 1.2802 \\
+All rows: 30\% conditional & 1.6095 & 1.1324 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across three orders on the same 1,024 test queries, the mean within-query NLL range is 0.2455 nats per hidden characteristic. This shows why order is part of the current MADE evaluation design and why its conditional result should be understood as order-specific. Figure~\ref{fig:made_quarters} displays test conditional NLL by quarter.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{made_conditional_nll_by_quarter.pdf}
+    \caption{Held-out conditional NLL by test quarter under the matched 30\% masking protocol.}
+    \label{fig:made_quarters}
+\end{figure}
+
+\subsection{Initial probabilistic-circuit result and reporting template}
+
+The current SPFlow HCLT experiment reports 71.3966 nats per complete test row, or 1.5866 nats per characteristic, on 25,765 complete test records. Its factorized reference, trained on the same 50,000 sampled complete training rows, obtains 1.5891 nats per characteristic. The initial HCLT therefore improves this complete-case full-vector score by approximately 0.0025 nats per characteristic. This is a small preliminary gain. The PC experiment uses a capped complete-case training sample, while MADE uses all available training rows and its reported conditional task differs; these values are not a direct head-to-head result.
+
+The current experiment also reports 1.5863 nats per hidden characteristic for its current 30\% conditional test query. A matched PC factorized conditional score and a broader set of structural/hyperparameter comparisons should be added before drawing conclusions about conditional-query gains. The following table provides a reporting structure for future PC tuning; bracketed fields are placeholders for the final selected configuration and matched evaluation.
+
+\begin{table}[t]
+\caption{Current and planned PC results. NLL values are in nats per characteristic. The current HCLT uses the initial 50,000-row complete-case training sample.}
+\label{tab:pc}
+\centering
+\small
+\begin{tabular}{p{0.40\linewidth}ccc}
+\toprule
+Model/configuration & Full-vector test & Conditional test & Train rows \\
+\midrule
+Initial HCLT (8 hidden states; 1 tree) & 1.5866 & 1.5863 & 50,000 \\
+Matched factorized reference & 1.5891 & [compute] & 50,000 \\
+Final tuned PC: [family and structure] & [TBD] & [TBD] & [TBD] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the final PC result, report the selected circuit family, structure settings, training subset, best validation epoch, validation NLL, test full-vector NLL, and conditional NLL on the same test rows and masks as the reference models. Add the matched improvement with uncertainty if repeated or paired query evaluation is available. The current design exposes meaningful tuning choices---HCLT hidden-state count, tree candidates, mutual-information smoothing, and training sample size, or RAT-SPN depth, region channels, repetitions, and leaf/root channels. These choices should be selected on validation likelihood and recorded together with runtime and circuit size when those measurements are available.
+
+\section{Limitations and Next Steps}
+
+The present experiments show that MADE captures useful dependencies for conditional prediction, while the first HCLT run provides a tractable PC baseline with a modest complete-case likelihood gain over its matched factorized reference. A stronger PC comparison requires tuning and a common training population, test subset, and query mask set. Future work will expand structure search, evaluate query latency and model size, and compare exact PC evidence queries with MADE's order-conditioned evaluation. Additional mask regimes, including whole-characteristic groups, can test whether conclusions depend on the artificial masking design.
+
+The observation process is not fully modeled by the current likelihood comparisons. Naturally missing values are marginalized for MADE's observed-data objective and omitted from the initial complete-case PC experiment. Artificial masking permits ground-truth conditional evaluation, but extrapolation to naturally missing values requires assumptions about why values are absent and whether the observed data identify the target distribution. The joint mask-and-value MADE is exploratory and will require separate reporting of mask and value performance.
+
+The next datasets are planned rather than completed. For UCI Census-Income (KDD), categories and numeric bins should be learned using training data only, and artificial masking should be applied to values that were originally observed [9]. For Wall Street Journal articles, a documented text vocabulary will define binary features [8]. Both extensions should preserve chronological or otherwise leakage-aware splits where the data support them.
+
+\section{Project Roadmap}
+
+\paragraph{Yunchen Zhang:} Lead optimization and scaling of probabilistic circuit structures; extend MADE arbitrary-conditioning routines and order-sensitivity diagnostics.
+
+\paragraph{Tingan Zhu:} Refine observation-pattern diagnostics and implement controlled masking generators for evaluation; compare masking strategies with consistent likelihood metrics.
+
+\paragraph{Joint work:} Validate data splits and feature encodings, run matched model comparisons, prepare figures and uncertainty summaries, and complete the final report.
+
+\section*{References}
+\small
+
+[1] Rubin, D. B. (1976). Inference and missing data. \emph{Biometrika}, 63(3), 581--592.
+
+[2] Germain, M., Gregor, K., Murray, I., and Larochelle, H. (2015). MADE: Masked autoencoder for distribution estimation. \emph{Proceedings of the 32nd International Conference on Machine Learning}, 881--889. \href{https://proceedings.mlr.press/v37/germain15.html}{Paper}.
+
+[3] Choi, Y., Vergari, A., and Van den Broeck, G. (2020). Probabilistic circuits: A unifying framework for tractable probabilistic models. Unpublished manuscript. \href{https://starai.cs.ucla.edu/papers/ProbCirc20.pdf}{Manuscript}.
+
+[4] Liu, A., Ahmed, K., and Van den Broeck, G. (2024). Scaling tractable probabilistic circuits: A systems perspective. \emph{Proceedings of the 41st International Conference on Machine Learning}, 30630--30646. \href{https://proceedings.mlr.press/v235/liu24a.html}{Paper}.
+
+[5] Fama, E. F., and French, K. R. (2015). A five-factor asset pricing model. \emph{Journal of Financial Economics}, 116(1), 1--22. \href{https://www.sciencedirect.com/science/article/pii/S0304405X14002323}{Paper}.
+
+[6] Little, R. J. A., and Rubin, D. B. (2019). \emph{Statistical Analysis with Missing Data}, 3rd ed. Wiley. \href{https://onlinelibrary.wiley.com/doi/book/10.1002/9781119482260}{Book}.
+
+[7] Poon, H., and Domingos, P. (2011). Sum-product networks: A new deep architecture. \emph{Proceedings of the 27th Conference on Uncertainty in Artificial Intelligence}, 385--394. \href{https://proceedings.mlr.press/r9/poon11a.html}{Paper}.
+
+[10] Peharz, R., Vergari, A., Stelzner, K., Molina, A., Shao, X., Trapp, M., Kersting, K., and Ghahramani, Z. (2019). Random sum-product networks: A simple but effective approach to probabilistic deep learning. \emph{Proceedings of the 35th Conference on Uncertainty in Artificial Intelligence}. \href{https://www.aiml.informatik.tu-darmstadt.de/papers/peharz2019uai_ratspns.pdf}{Paper}.
+
+[8] ProQuest. \href{https://about.proquest.com/en/products-services/TDM-Studio}{TDM Studio} and \href{https://about.proquest.com/en/products-services/US-Major-Dailies/}{U.S. Major Dailies} collection descriptions.
+
+[9] UCI Machine Learning Repository. (2000). \href{https://archive.ics.uci.edu/dataset/117/census+income+kdd}{Census-Income (KDD) dataset}. 299,285 records and 41 features. doi:10.24432/C5N30T.
+
+\end{document}
